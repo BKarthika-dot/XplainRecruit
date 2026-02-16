@@ -182,3 +182,153 @@ what_if_df["InterviewScore"] = what_if_interview
 what_if_proba = model.predict_proba(what_if_df)[0][1]
 
 st.write(f"Updated Selection Probability: **{what_if_proba:.2f}**")
+
+
+
+st.markdown("---")
+st.subheader("🔍 Fairness Sensitivity Audit (Counterfactual Probe)")
+
+base_df = input_df.copy()
+base_proba = model.predict_proba(base_df)[0][1]
+base_decision = base_proba >= THRESHOLD
+
+# -----------------------------
+# Feature groups
+# -----------------------------
+actionable_features = {
+    "InterviewScore": 0.5,
+    "SkillScore": 0.5,
+    "PersonalityScore": 0.5,
+    "ExperienceYears": 1.0
+}
+
+protected_features = {
+    "Gender": 1,
+    "Age": 1,
+    "DistanceFromCompany": 1
+}
+
+results = []
+
+# -----------------------------
+# Counterfactual probe function
+# -----------------------------
+def probe_feature(feature, step, binary=False, max_cap=None):
+
+    original = base_df[feature].values[0]
+
+    # --- Binary case (Gender) ---
+    if binary:
+        flipped = 1 - original
+        cf = base_df.copy()
+        cf[feature] = flipped
+
+        new_proba = model.predict_proba(cf)[0][1]
+        new_decision = new_proba >= THRESHOLD
+
+        return {
+            "Feature": feature,
+            "Min Delta": abs(flipped - original),
+            "Decision Flip": new_decision != base_decision,
+            "Probability Shift": abs(new_proba - base_proba)
+        }
+
+    # --- Continuous case ---
+    min_delta = None
+    decision_flip = False
+    max_prob_shift = 0
+
+    for i in range(1, 200):
+
+        new_value = original + i * step
+
+        if max_cap is not None and new_value > max_cap:
+            break
+
+        cf = base_df.copy()
+        cf[feature] = new_value
+
+        new_proba = model.predict_proba(cf)[0][1]
+        new_decision = new_proba >= THRESHOLD
+
+        prob_shift = abs(new_proba - base_proba)
+        max_prob_shift = max(max_prob_shift, prob_shift)
+
+        if new_decision != base_decision:
+            min_delta = new_value - original
+            decision_flip = True
+            break
+
+    return {
+        "Feature": feature,
+        "Min Delta": min_delta,
+        "Decision Flip": decision_flip,
+        "Probability Shift": max_prob_shift
+    }
+
+# -----------------------------
+# Evaluate actionable
+# -----------------------------
+for feature, step in actionable_features.items():
+    max_cap = max_experience if feature == "ExperienceYears" else None
+    result = probe_feature(feature, step, binary=False, max_cap=max_cap)
+    result["Type"] = "Actionable"
+    results.append(result)
+
+# -----------------------------
+# Evaluate protected
+# -----------------------------
+for feature, step in protected_features.items():
+
+    if feature == "Gender":
+        result = probe_feature(feature, step, binary=True)
+    else:
+        result = probe_feature(feature, step, binary=False)
+
+    result["Type"] = "Protected"
+    results.append(result)
+
+# -----------------------------
+# Convert to DataFrame
+# -----------------------------
+results_df = pd.DataFrame(results)
+
+st.table(results_df)
+
+# -----------------------------
+# Protected Sensitivity Flagging
+# -----------------------------
+protected_df = results_df[results_df["Type"] == "Protected"]
+
+decision_flip_protected = protected_df[protected_df["Decision Flip"] == True]
+prob_shift_protected = protected_df[
+    (protected_df["Decision Flip"] == False) &
+    (protected_df["Probability Shift"] > 0.01)
+]
+
+if not decision_flip_protected.empty:
+    feature = decision_flip_protected.iloc[0]["Feature"]
+    st.error(
+        f"🚨 Decision flips when modifying protected attribute '{feature}'. "
+        "This indicates counterfactual dependence."
+    )
+
+elif not prob_shift_protected.empty:
+    feature = prob_shift_protected.iloc[0]["Feature"]
+    shift = prob_shift_protected.iloc[0]["Probability Shift"]
+
+    st.warning(
+        f"⚠️ Protected attribute '{feature}' influences predicted probability "
+        f"(Δ = {shift:.3f}), though classification remains unchanged."
+    )
+
+else:
+    st.success(
+        "No protected attribute caused decision reversal or meaningful "
+        "probability shift under single-feature perturbations."
+    )
+
+st.caption(
+    "This probe evaluates local counterfactual sensitivity by varying one feature "
+    "at a time. Protected attribute sensitivity signals potential fairness risk."
+)
